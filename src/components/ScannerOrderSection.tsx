@@ -25,10 +25,14 @@ import {
 import { CanteenMenuItem } from '../types/order';
 import { RealQrCode, downloadQrPng } from './RealQrCode';
 
+import { PeerHostStatus } from '../utils/peerSync';
+
 interface ScannerOrderSectionProps {
   onSelectDishForManualForm?: (item: CanteenMenuItem) => void;
   onOpenDishMenu?: (dish?: CanteenMenuItem | null) => void;
   syncMode?: 'server' | 'local';
+  kitchenId?: string;
+  peerStatus?: PeerHostStatus;
 }
 
 const PUBLIC_QR_STORAGE_KEY = 'sdmit_campusbite_public_qr_url';
@@ -79,6 +83,8 @@ export const ScannerOrderSection: React.FC<ScannerOrderSectionProps> = ({
   onSelectDishForManualForm,
   onOpenDishMenu,
   syncMode = 'server',
+  kitchenId,
+  peerStatus = 'idle',
 }) => {
   const [selectedItem, setSelectedItem] = useState<CanteenMenuItem>(CANTEEN_MENU[0]);
   const [menuCategory, setMenuCategory] = useState<'All' | 'Meals' | 'Snacks' | 'Beverages'>('All');
@@ -123,11 +129,15 @@ export const ScannerOrderSection: React.FC<ScannerOrderSectionProps> = ({
     try {
       const url = new URL(activeBaseUrl);
       url.searchParams.set('view', 'dishes');
+      if (syncMode === 'local' && kitchenId) {
+        url.searchParams.set('kitchen', kitchenId);
+      }
       return url.toString();
     } catch {
-      return `${activeBaseUrl}?view=dishes`;
+      const extra = syncMode === 'local' && kitchenId ? `&kitchen=${encodeURIComponent(kitchenId)}` : '';
+      return `${activeBaseUrl}?view=dishes${extra}`;
     }
-  }, [activeBaseUrl]);
+  }, [activeBaseUrl, kitchenId, syncMode]);
 
   const activeKioskLabel = 'SDMIT CampusBite · Public Menu QR';
 
@@ -429,8 +439,18 @@ export const ScannerOrderSection: React.FC<ScannerOrderSectionProps> = ({
               </p>
             )}
             {syncMode === 'local' && (
-              <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg px-2.5 py-2 leading-relaxed">
-                This host is serving static files only (like GitHub Pages), so there is no live server. Orders sync across tabs on the same browser; to receive orders from customer phones on this screen, run/publish the live app server.
+              <p
+                className={`text-[11px] font-medium rounded-lg px-2.5 py-2 leading-relaxed border ${
+                  peerStatus === 'ready'
+                    ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800/70'
+                    : 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70'
+                }`}
+              >
+                {peerStatus === 'ready'
+                  ? `Direct Mobile-to-Laptop Sync Ready (Room: ${kitchenId}). Keep this dashboard open on the laptop and any phone scanning this QR sends orders straight to this display.`
+                  : peerStatus === 'connecting'
+                    ? `Connecting direct Mobile-to-Laptop sync (Room: ${kitchenId})...`
+                    : `Direct sync reconnecting (Room: ${kitchenId}). Re-open or refresh this tab if mobile orders cannot reach this screen.`}
               </p>
             )}
           </form>

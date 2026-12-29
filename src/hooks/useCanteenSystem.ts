@@ -22,6 +22,13 @@ import {
   SYNC_CHANNEL_NAME,
   localCanteenStore,
 } from '../utils/localCanteenStore';
+import {
+  PeerHostStatus,
+  getKitchenIdFromUrl,
+  getOrCreateKitchenId,
+  sendOrderToKitchen,
+  startKitchenHost,
+} from '../utils/peerSync';
 
 const THEME_STORAGE_KEY = 'canteen_theme_v1';
 
@@ -138,12 +145,15 @@ export function useCanteenSystem() {
   const [lastServedOrder, setLastServedOrder] = useState<Order | null>(null);
   const [lastHighlight, setLastHighlight] = useState<ServerStatePayload['lastHighlight']>(null);
   const [syncMode, setSyncMode] = useState<'server' | 'local'>('server');
+  const [kitchenId] = useState<string>(() => getOrCreateKitchenId());
+  const [peerStatus, setPeerStatus] = useState<PeerHostStatus>('idle');
 
   const localCreatedIdsRef = useRef<Set<string>>(new Set());
   const seenOrderIdsRef = useRef<Set<string>>(new Set());
   const hasHydratedRef = useRef<boolean>(false);
   const localVersionRef = useRef<number>(0);
   const useLocalModeRef = useRef<boolean>(false);
+  const targetKitchenIdRef = useRef<string | null>(getKitchenIdFromUrl());
 
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
@@ -336,6 +346,29 @@ export function useCanteenSystem() {
       }, 3000);
     };
 
+    let stopPeerHost: (() => void) | null = null;
+
+    const isCustomerQrView = () => {
+      if (typeof window === 'undefined') return false;
+      const params = new URLSearchParams(window.location.search);
+      return params.get('view') === 'dishes' || Boolean(params.get('kitchen'));
+    };
+
+    const startPeerHostIfNeeded = () => {
+      if (closed || stopPeerHost || isCustomerQrView()) return;
+      stopPeerHost = startKitchenHost(kitchenId, {
+        onStatusChange: (status) => {
+          if (!closed) setPeerStatus(status);
+        },
+        onIncomingOrder: (payload) => {
+          const localRes = localCanteenStore.placeOrder(payload);
+          const created = enrichOrder(localRes.order);
+          applyServerState(localRes.state, true, true);
+          return created;
+        },
+      });
+    };
+
     (async () => {
       const probe = await fetchJsonOrNull<ServerStatePayload | { state?: ServerStatePayload }>(
         './api/state'
@@ -345,6 +378,7 @@ export function useCanteenSystem() {
       if (probe.ok && serverState) {
         useLocalModeRef.current = false;
         setSyncMode('server');
+        setPeerStatus('idle');
         applyServerState(serverState, true, false);
         connectSse();
         startBackupPoll();
@@ -353,12 +387,14 @@ export function useCanteenSystem() {
         setSyncMode('local');
         localCanteenStore.load();
         applyServerState(localCanteenStore.getState(), true, false);
+        startPeerHostIfNeeded();
       }
     })();
 
     return () => {
       closed = true;
       source?.close();
+      stopPeerHost?.();
       broadcastChannel?.close();
       window.removeEventListener('storage', handleStorage);
       if (reconnectTimer !== null) {
@@ -368,7 +404,7 @@ export function useCanteenSystem() {
         window.clearInterval(pollTimer);
       }
     };
-  }, [applyServerState]);
+  }, [applyServerState, kitchenId]);
 
   const toggleTheme = useCallback(() => {
     setIsDark((prev) => !prev);
@@ -431,6 +467,34 @@ export function useCanteenSystem() {
         useLocalModeRef.current = true;
       }
 
+      // On static hosts (GitHub Pages), send customer phone QR orders directly to the paired laptop via WebRTC
+      const targetKitchen = targetKitchenIdRef.current;
+      if (targetKitchen && targetKitchen !== kitchenId) {
+        const peerResult = await sendOrderToKitchen(targetKitchen, {
+          customerName: input.customerName.trim(),
+          tableNumber: input.tableNumber.trim().toUpperCase(),
+          foodItem: input.foodItem.trim(),
+          quantity: input.quantity,
+          unitPrice: input.unitPrice,
+          orderType: input.orderType,
+          specialInstructions: input.specialInstructions.trim(),
+          clientRequestId: input.clientRequestId,
+        });
+        if (!peerResult.ok) {
+          pushToast('Display Not Reached', peerResult.error, 'error');
+          return null;
+        }
+        const confirmed = enrichOrder(peerResult.order);
+        pushToast(
+          `${confirmed.id} Sent to Display`,
+          `${confirmed.quantity}x ${confirmed.foodItem} (${formatPrice(
+            confirmed.totalPrice
+          )}) for Table ${confirmed.tableNumber} received by the canteen counter.`,
+          confirmed.orderType === 'Urgent' ? 'urgent' : 'success'
+        );
+        return confirmed;
+      }
+
       const localRes = localCanteenStore.placeOrder(input);
       const created = enrichOrder(localRes.order);
       localCreatedIdsRef.current.add(created.id);
@@ -439,7 +503,7 @@ export function useCanteenSystem() {
       notifyCreated(created);
       return created;
     },
-    [applyServerState, pushToast]
+    [applyServerState, kitchenId, pushToast]
   );
 
   const serveNextOrder = useCallback(async (): Promise<Order | null> => {
@@ -711,6 +775,8 @@ export function useCanteenSystem() {
     isDark,
     toggleTheme,
     syncMode,
+    kitchenId,
+    peerStatus,
     toasts,
     dismissToast,
     lastHighlight,

@@ -61,6 +61,8 @@ export default function App() {
     isDark,
     toggleTheme,
     syncMode,
+    kitchenId,
+    peerStatus,
     toasts,
     dismissToast,
     lastHighlight,
@@ -457,6 +459,8 @@ export default function App() {
             onSelectDishForManualForm={handleSelectDishForManualForm}
             onOpenDishMenu={handleOpenDishMenu}
             syncMode={syncMode}
+            kitchenId={kitchenId}
+            peerStatus={peerStatus}
           />
         )}
 
