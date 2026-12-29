@@ -11,7 +11,8 @@ import {
 } from '../dsa/dataStructures';
 import { Order, OrderType, QueueOperationEvent } from '../types/order';
 
-const LOCAL_STORAGE_KEY = 'sdmit_campusbite_local_state_v1';
+export const LOCAL_STORAGE_KEY = 'sdmit_campusbite_local_state_v1';
+export const SYNC_CHANNEL_NAME = 'sdmit_campusbite_sync_v1';
 
 export interface LocalStoreStatePayload {
   dynamicArray: DynamicArraySnapshot<Order>;
@@ -29,6 +30,14 @@ export interface LocalStoreStatePayload {
     timestamp: number;
   } | null;
   version: number;
+}
+
+export interface LocalSyncMessage {
+  state: LocalStoreStatePayload;
+  meta?: {
+    event: 'order_created' | 'order_served' | 'peek' | 'history_cleared' | 'all_cleared';
+    order?: Order;
+  };
 }
 
 interface PlaceOrderLocalInput {
@@ -83,13 +92,22 @@ class LocalCanteenStore {
     this.load();
   }
 
-  private load() {
+  /**
+   * Reload latest persisted state from localStorage so multiple browser tabs
+   * never overwrite each other's orders.
+   */
+  public load() {
     if (typeof window === 'undefined') return;
     try {
       const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
       if (!raw) return;
       const parsed = JSON.parse(raw) as LocalStoreStatePayload;
-      if (!parsed.dynamicArray || !parsed.normalQueue || !parsed.circularQueue || !parsed.priorityQueue) {
+      if (
+        !parsed.dynamicArray ||
+        !parsed.normalQueue ||
+        !parsed.circularQueue ||
+        !parsed.priorityQueue
+      ) {
         return;
       }
       this.dynamicArray = DynamicArray.fromSnapshot<Order>(parsed.dynamicArray);
@@ -107,13 +125,23 @@ class LocalCanteenStore {
     }
   }
 
-  private save() {
+  private saveAndBroadcast(meta?: LocalSyncMessage['meta']) {
     this.version++;
+    const state = this.getState();
     if (typeof window === 'undefined') return;
     try {
-      window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(this.getState()));
+      window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
     } catch {
       // Ignore quota errors
+    }
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        channel.postMessage({ state, meta } satisfies LocalSyncMessage);
+        channel.close();
+      }
+    } catch {
+      // BroadcastChannel may be unavailable in restricted contexts
     }
   }
 
@@ -137,6 +165,8 @@ class LocalCanteenStore {
   }
 
   placeOrder(input: PlaceOrderLocalInput): { order: Order; state: LocalStoreStatePayload } {
+    this.load();
+
     if (input.clientRequestId && this.requestIds.has(input.clientRequestId)) {
       return {
         order: this.requestIds.get(input.clientRequestId)!,
@@ -221,7 +251,7 @@ class LocalCanteenStore {
       this.requestIds.set(input.clientRequestId, order);
     }
 
-    this.save();
+    this.saveAndBroadcast({ event: 'order_created', order });
     return { order, state: this.getState() };
   }
 
@@ -246,6 +276,7 @@ class LocalCanteenStore {
   }
 
   serveNext(): { served: Order | null; state: LocalStoreStatePayload } {
+    this.load();
     const highest = this.priorityQueue.removeHighestPriorityOrder();
     if (!highest) {
       return { served: null, state: this.getState() };
@@ -263,18 +294,19 @@ class LocalCanteenStore {
         completed.id
       )
     );
-    this.save();
+    this.saveAndBroadcast({ event: 'order_served', order: completed });
     return { served: completed, state: this.getState() };
   }
 
   dequeueNormal(): { served: Order | null; state: LocalStoreStatePayload } {
+    this.load();
     const item = this.normalQueue.dequeue();
     if (!item) return { served: null, state: this.getState() };
     this.circularQueue.removeWhere((o) => o.id === item.id);
     this.priorityQueue.removeWhere((o) => o.id === item.id);
     const completed = this.finalizeServed(item, 'Normal Queue');
     this.pushLog(makeLog('Normal Queue', 'DEQUEUE', `Dequeued ${completed.id}`, completed.id));
-    this.save();
+    this.saveAndBroadcast({ event: 'order_served', order: completed });
     return { served: completed, state: this.getState() };
   }
 
@@ -284,6 +316,7 @@ class LocalCanteenStore {
     wrappedAround: boolean;
     state: LocalStoreStatePayload;
   } {
+    this.load();
     const res = this.circularQueue.dequeue();
     if (!res.item) {
       return { served: null, removedIndex: -1, wrappedAround: false, state: this.getState() };
@@ -299,7 +332,7 @@ class LocalCanteenStore {
         completed.id
       )
     );
-    this.save();
+    this.saveAndBroadcast({ event: 'order_served', order: completed });
     return {
       served: completed,
       removedIndex: res.removedIndex,
@@ -317,6 +350,7 @@ class LocalCanteenStore {
     reason?: string;
     state: LocalStoreStatePayload;
   } {
+    this.load();
     const idx = this.dynamicArray.findIndex((o) => o.id === orderId);
     if (idx === -1) return { served: null, reason: 'not_found', state: this.getState() };
     const existing = this.dynamicArray.get(idx);
@@ -329,22 +363,24 @@ class LocalCanteenStore {
     this.circularQueue.removeWhere((o) => o.id === orderId);
     const completed = this.finalizeServed(existing, 'Serve Engine');
     this.pushLog(makeLog('Serve Engine', 'DEQUEUE', `Served ${completed.id}`, completed.id));
-    this.save();
+    this.saveAndBroadcast({ event: 'order_served', order: completed });
     return { served: completed, state: this.getState() };
   }
 
   logPeek(structure: QueueOperationEvent['structure'], summary: string, orderId?: string) {
+    this.load();
     this.pushLog(makeLog(structure, 'PEEK', summary, orderId));
-    this.save();
+    this.saveAndBroadcast({ event: 'peek' });
     return this.getState();
   }
 
   clearHistory(): { state: LocalStoreStatePayload } {
+    this.load();
     const pending = this.dynamicArray.toArray().filter((o) => o.status === 'Pending');
     this.dynamicArray.clear();
     pending.forEach((o) => this.dynamicArray.push(o));
     this.pushLog(makeLog('Dynamic Array', 'RESET', 'Cleared completed order history.'));
-    this.save();
+    this.saveAndBroadcast({ event: 'history_cleared' });
     return { state: this.getState() };
   }
 
@@ -359,7 +395,7 @@ class LocalCanteenStore {
     this.lastServedOrder = null;
     this.lastHighlight = null;
     this.requestIds.clear();
-    this.save();
+    this.saveAndBroadcast({ event: 'all_cleared' });
     return this.getState();
   }
 }

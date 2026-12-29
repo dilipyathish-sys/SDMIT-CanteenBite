@@ -28,6 +28,7 @@ import { RealQrCode, downloadQrPng } from './RealQrCode';
 interface ScannerOrderSectionProps {
   onSelectDishForManualForm?: (item: CanteenMenuItem) => void;
   onOpenDishMenu?: (dish?: CanteenMenuItem | null) => void;
+  syncMode?: 'server' | 'local';
 }
 
 const PUBLIC_QR_STORAGE_KEY = 'sdmit_campusbite_public_qr_url';
@@ -77,6 +78,7 @@ function normalizeHttpUrl(rawInput: string): string | null {
 export const ScannerOrderSection: React.FC<ScannerOrderSectionProps> = ({
   onSelectDishForManualForm,
   onOpenDishMenu,
+  syncMode = 'server',
 }) => {
   const [selectedItem, setSelectedItem] = useState<CanteenMenuItem>(CANTEEN_MENU[0]);
   const [menuCategory, setMenuCategory] = useState<'All' | 'Meals' | 'Snacks' | 'Beverages'>('All');
@@ -424,6 +426,11 @@ export const ScannerOrderSection: React.FC<ScannerOrderSectionProps> = ({
                 {usingPrivateUrl
                   ? 'Publish the app first so anyone can open it without signing in, then paste the published URL here (or open the published app directly) to generate your printable public QR.'
                   : 'Every scan opens the items-only mobile ordering menu at this URL with ?view=dishes.'}
+              </p>
+            )}
+            {syncMode === 'local' && (
+              <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg px-2.5 py-2 leading-relaxed">
+                This host is serving static files only (like GitHub Pages), so there is no live server. Orders sync across tabs on the same browser; to receive orders from customer phones on this screen, run/publish the live app server.
               </p>
             )}
           </form>

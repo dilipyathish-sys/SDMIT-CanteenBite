@@ -16,7 +16,12 @@ import {
   QueueOperationEvent,
   ToastNotification,
 } from '../types/order';
-import { localCanteenStore } from '../utils/localCanteenStore';
+import {
+  LOCAL_STORAGE_KEY,
+  LocalSyncMessage,
+  SYNC_CHANNEL_NAME,
+  localCanteenStore,
+} from '../utils/localCanteenStore';
 
 const THEME_STORAGE_KEY = 'canteen_theme_v1';
 
@@ -132,6 +137,7 @@ export function useCanteenSystem() {
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
   const [lastServedOrder, setLastServedOrder] = useState<Order | null>(null);
   const [lastHighlight, setLastHighlight] = useState<ServerStatePayload['lastHighlight']>(null);
+  const [syncMode, setSyncMode] = useState<'server' | 'local'>('server');
 
   const localCreatedIdsRef = useRef<Set<string>>(new Set());
   const localVersionRef = useRef<number>(0);
@@ -246,15 +252,59 @@ export function useCanteenSystem() {
       }
     };
 
+    // Cross-tab real-time sync for static hosting (GitHub Pages / localStorage mode)
+    let broadcastChannel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        broadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        broadcastChannel.onmessage = (event: MessageEvent<LocalSyncMessage>) => {
+          if (!useLocalModeRef.current) return;
+          const payload = event.data;
+          if (!payload?.state) return;
+          localCanteenStore.load();
+          applyServerState(payload.state, true);
+          if (payload.meta?.event === 'order_created' && payload.meta.order) {
+            const incoming = enrichOrder(payload.meta.order);
+            if (!localCreatedIdsRef.current.has(incoming.id)) {
+              pushToast(
+                `New Order · ${incoming.id}`,
+                `${incoming.quantity}x ${incoming.foodItem} (${formatPrice(
+                  incoming.totalPrice
+                )}) for ${incoming.customerName} · Table ${incoming.tableNumber}`,
+                incoming.orderType === 'Urgent' ? 'urgent' : 'success'
+              );
+            }
+          }
+        };
+      }
+    } catch {
+      // ignore BroadcastChannel failures
+    }
+
+    const handleStorage = (event: StorageEvent) => {
+      if (!useLocalModeRef.current || event.key !== LOCAL_STORAGE_KEY || !event.newValue) return;
+      try {
+        const parsed = JSON.parse(event.newValue) as ServerStatePayload;
+        localCanteenStore.load();
+        applyServerState(parsed, true);
+      } catch {
+        // ignore malformed storage update
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+
     (async () => {
       const probe = await fetchJsonOrNull<ServerStatePayload>('./api/state');
       if (closed) return;
       if (probe.ok && probe.data && probe.data.dynamicArray) {
         useLocalModeRef.current = false;
+        setSyncMode('server');
         applyServerState(probe.data, true);
         connectSse();
       } else {
         useLocalModeRef.current = true;
+        setSyncMode('local');
+        localCanteenStore.load();
         applyServerState(localCanteenStore.getState(), true);
       }
     })();
@@ -262,6 +312,8 @@ export function useCanteenSystem() {
     return () => {
       closed = true;
       source?.close();
+      broadcastChannel?.close();
+      window.removeEventListener('storage', handleStorage);
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
@@ -331,6 +383,8 @@ export function useCanteenSystem() {
 
       const localRes = localCanteenStore.placeOrder(input);
       const created = enrichOrder(localRes.order);
+      localCreatedIdsRef.current.add(created.id);
+      setSyncMode('local');
       applyServerState(localRes.state, true);
       notifyCreated(created);
       return created;
@@ -606,6 +660,7 @@ export function useCanteenSystem() {
   return {
     isDark,
     toggleTheme,
+    syncMode,
     toasts,
     dismissToast,
     lastHighlight,

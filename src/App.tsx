@@ -57,6 +57,7 @@ export default function App() {
   const {
     isDark,
     toggleTheme,
+    syncMode,
     toasts,
     dismissToast,
     lastHighlight,
@@ -344,6 +345,7 @@ export default function App() {
           <ScannerOrderSection
             onSelectDishForManualForm={handleSelectDishForManualForm}
             onOpenDishMenu={handleOpenDishMenu}
+            syncMode={syncMode}
           />
         )}
 
