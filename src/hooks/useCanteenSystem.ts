@@ -16,6 +16,7 @@ import {
   QueueOperationEvent,
   ToastNotification,
 } from '../types/order';
+import { localCanteenStore } from '../utils/localCanteenStore';
 
 const THEME_STORAGE_KEY = 'canteen_theme_v1';
 
@@ -85,7 +86,7 @@ function enrichOrder(order: Order & { studentId?: string }): Order {
       typeof order.totalPrice === 'number' && order.totalPrice > 0
         ? order.totalPrice
         : unitPrice * order.quantity,
-    itemImage: order.itemImage || details.image,
+    itemImage: details.image,
   };
 }
 
@@ -109,6 +110,23 @@ function hydrateFromServer(payload: ServerStatePayload): SystemEngines {
   };
 }
 
+async function fetchJsonOrNull<T>(
+  url: string,
+  init?: RequestInit
+): Promise<{ ok: boolean; status: number; data: T | null; unreachable: boolean }> {
+  try {
+    const res = await fetch(url, init);
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, status: res.status, data: null, unreachable: true };
+    }
+    const data = (await res.json()) as T;
+    return { ok: res.ok, status: res.status, data, unreachable: false };
+  } catch {
+    return { ok: false, status: 0, data: null, unreachable: true };
+  }
+}
+
 export function useCanteenSystem() {
   const [engines, setEngines] = useState<SystemEngines>(() => buildEmptyEngines());
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
@@ -117,6 +135,7 @@ export function useCanteenSystem() {
 
   const localCreatedIdsRef = useRef<Set<string>>(new Set());
   const localVersionRef = useRef<number>(0);
+  const useLocalModeRef = useRef<boolean>(false);
 
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
@@ -157,11 +176,11 @@ export function useCanteenSystem() {
     []
   );
 
-  const applyServerState = useCallback((payload: ServerStatePayload) => {
+  const applyServerState = useCallback((payload: ServerStatePayload, force = false) => {
     if (!payload || !payload.dynamicArray || !payload.normalQueue || !payload.circularQueue || !payload.priorityQueue) {
       return;
     }
-    if (typeof payload.version === 'number' && payload.version < localVersionRef.current) {
+    if (!force && typeof payload.version === 'number' && payload.version < localVersionRef.current) {
       return;
     }
     localVersionRef.current = payload.version || 0;
@@ -176,16 +195,16 @@ export function useCanteenSystem() {
     }
   }, []);
 
-  // Connect to real-time SSE stream so mobile QR orders appear immediately on laptops/screens
+  // Probe live backend; connect SSE when available, otherwise run seamlessly in local browser mode (GitHub Pages)
   useEffect(() => {
     let closed = false;
     let source: EventSource | null = null;
     let reconnectTimer: number | null = null;
 
-    const connect = () => {
-      if (closed) return;
+    const connectSse = () => {
+      if (closed || useLocalModeRef.current) return;
       try {
-        source = new EventSource('/api/orders/stream');
+        source = new EventSource('./api/orders/stream');
         source.addEventListener('sync', (event) => {
           try {
             const parsed = JSON.parse((event as MessageEvent).data) as {
@@ -215,19 +234,30 @@ export function useCanteenSystem() {
         source.onerror = () => {
           source?.close();
           source = null;
-          if (!closed && reconnectTimer === null) {
+          if (!closed && !useLocalModeRef.current && reconnectTimer === null) {
             reconnectTimer = window.setTimeout(() => {
               reconnectTimer = null;
-              connect();
+              connectSse();
             }, 3000);
           }
         };
       } catch {
-        // retry on transient failure
+        // ignore transient SSE error
       }
     };
 
-    connect();
+    (async () => {
+      const probe = await fetchJsonOrNull<ServerStatePayload>('./api/state');
+      if (closed) return;
+      if (probe.ok && probe.data && probe.data.dynamicArray) {
+        useLocalModeRef.current = false;
+        applyServerState(probe.data, true);
+        connectSse();
+      } else {
+        useLocalModeRef.current = true;
+        applyServerState(localCanteenStore.getState(), true);
+      }
+    })();
 
     return () => {
       closed = true;
@@ -244,8 +274,24 @@ export function useCanteenSystem() {
 
   const placeOrder = useCallback(
     async (input: PlaceOrderInput): Promise<Order | null> => {
-      try {
-        const res = await fetch('/api/orders', {
+      const notifyCreated = (created: Order) => {
+        pushToast(
+          `${created.id} Placed (${created.orderType})`,
+          `${created.quantity}x ${created.foodItem} (${formatPrice(
+            created.totalPrice
+          )}) for Table ${created.tableNumber} added to ${
+            created.orderType === 'Urgent' ? 'Priority Queue' : 'Normal & Circular Queues'
+          }.`,
+          created.orderType === 'Urgent' ? 'urgent' : 'success'
+        );
+      };
+
+      if (!useLocalModeRef.current) {
+        const res = await fetchJsonOrNull<{
+          order?: Order;
+          state?: ServerStatePayload;
+          error?: string;
+        }>('./api/orders', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -261,101 +307,110 @@ export function useCanteenSystem() {
           }),
         });
 
-        const data = (await res.json()) as {
-          order?: Order;
-          state?: ServerStatePayload;
-          error?: string;
-        };
-
-        if (!res.ok || !data.order || !data.state) {
-          pushToast('Order Failed', data.error || 'Could not place order. Please check your details.', 'error');
-          return null;
+        if (!res.unreachable) {
+          if (!res.ok || !res.data?.order || !res.data?.state) {
+            pushToast(
+              'Order Failed',
+              res.data?.error || 'Could not place order. Please check your details.',
+              'error'
+            );
+            return null;
+          }
+          const created = enrichOrder(res.data.order);
+          localCreatedIdsRef.current.add(created.id);
+          if (localCreatedIdsRef.current.size > 100) {
+            const oldest = localCreatedIdsRef.current.values().next().value;
+            if (oldest) localCreatedIdsRef.current.delete(oldest);
+          }
+          applyServerState(res.data.state);
+          notifyCreated(created);
+          return created;
         }
-
-        const created = enrichOrder(data.order);
-        localCreatedIdsRef.current.add(created.id);
-        if (localCreatedIdsRef.current.size > 100) {
-          const oldest = localCreatedIdsRef.current.values().next().value;
-          if (oldest) localCreatedIdsRef.current.delete(oldest);
-        }
-
-        applyServerState(data.state);
-
-        pushToast(
-          `${created.id} Placed (${created.orderType})`,
-          `${created.quantity}x ${created.foodItem} (${formatPrice(
-            created.totalPrice
-          )}) for Table ${created.tableNumber} added to ${
-            created.orderType === 'Urgent' ? 'Priority Queue' : 'Normal & Circular Queues'
-          }.`,
-          created.orderType === 'Urgent' ? 'urgent' : 'success'
-        );
-
-        return created;
-      } catch {
-        pushToast('Connection Error', 'Unable to reach the canteen server. Please try again.', 'error');
-        return null;
+        useLocalModeRef.current = true;
       }
+
+      const localRes = localCanteenStore.placeOrder(input);
+      const created = enrichOrder(localRes.order);
+      applyServerState(localRes.state, true);
+      notifyCreated(created);
+      return created;
     },
     [applyServerState, pushToast]
   );
 
   const serveNextOrder = useCallback(async (): Promise<Order | null> => {
-    try {
-      const res = await fetch('/api/orders/serve-next', { method: 'POST' });
-      const data = (await res.json()) as { served: Order | null; state: ServerStatePayload };
-      if (data.state) applyServerState(data.state);
-
-      if (!data.served) {
+    const handleResult = (servedRaw: Order | null, state?: ServerStatePayload, force = false) => {
+      if (state) applyServerState(state, force);
+      if (!servedRaw) {
         pushToast('No Pending Orders', 'All canteen orders have already been served.', 'info');
         return null;
       }
-
-      const served = enrichOrder(data.served);
+      const served = enrichOrder(servedRaw);
       pushToast(
         `Served ${served.id} · ${formatPrice(served.totalPrice)}`,
         `${served.orderType} order: ${served.quantity}x ${served.foodItem} handed over to ${served.customerName} (Table ${served.tableNumber}).`,
         served.orderType === 'Urgent' ? 'urgent' : 'success'
       );
       return served;
-    } catch {
-      pushToast('Connection Error', 'Could not serve next order.', 'error');
-      return null;
+    };
+
+    if (!useLocalModeRef.current) {
+      const res = await fetchJsonOrNull<{ served: Order | null; state: ServerStatePayload }>(
+        './api/orders/serve-next',
+        { method: 'POST' }
+      );
+      if (!res.unreachable && res.data) {
+        return handleResult(res.data.served, res.data.state);
+      }
+      useLocalModeRef.current = true;
     }
+
+    const localRes = localCanteenStore.serveNext();
+    return handleResult(localRes.served, localRes.state, true);
   }, [applyServerState, pushToast]);
 
   const dequeueNormalOrder = useCallback(async (): Promise<Order | null> => {
-    try {
-      const res = await fetch('/api/orders/dequeue-normal', { method: 'POST' });
-      const data = (await res.json()) as { served: Order | null; state: ServerStatePayload };
-      if (data.state) applyServerState(data.state);
-      if (!data.served) {
+    const handleResult = (servedRaw: Order | null, state?: ServerStatePayload, force = false) => {
+      if (state) applyServerState(state, force);
+      if (!servedRaw) {
         pushToast('Normal Queue Empty', 'No pending Normal orders to dequeue.', 'info');
         return null;
       }
-      const served = enrichOrder(data.served);
+      const served = enrichOrder(servedRaw);
       pushToast(
         `Normal Queue Dequeued ${served.id}`,
         `Served ${served.foodItem} (${formatPrice(served.totalPrice)}) for Table ${served.tableNumber}.`,
         'success'
       );
       return served;
-    } catch {
-      pushToast('Connection Error', 'Could not dequeue normal order.', 'error');
-      return null;
+    };
+
+    if (!useLocalModeRef.current) {
+      const res = await fetchJsonOrNull<{ served: Order | null; state: ServerStatePayload }>(
+        './api/orders/dequeue-normal',
+        { method: 'POST' }
+      );
+      if (!res.unreachable && res.data) {
+        return handleResult(res.data.served, res.data.state);
+      }
+      useLocalModeRef.current = true;
     }
+
+    const localRes = localCanteenStore.dequeueNormal();
+    return handleResult(localRes.served, localRes.state, true);
   }, [applyServerState, pushToast]);
 
   const dequeueCircularOrder = useCallback(async (): Promise<Order | null> => {
-    try {
-      const res = await fetch('/api/orders/dequeue-circular', { method: 'POST' });
-      const data = (await res.json()) as {
+    const handleResult = (
+      data: {
         served: Order | null;
         removedIndex: number;
         wrappedAround: boolean;
         state: ServerStatePayload;
-      };
-      if (data.state) applyServerState(data.state);
+      },
+      force = false
+    ) => {
+      if (data.state) applyServerState(data.state, force);
       if (!data.served) {
         pushToast('Circular Queue Empty', 'No pending Normal orders in the Circular Queue.', 'info');
         return null;
@@ -369,22 +424,32 @@ export function useCanteenSystem() {
         'success'
       );
       return served;
-    } catch {
-      pushToast('Connection Error', 'Could not dequeue circular order.', 'error');
-      return null;
+    };
+
+    if (!useLocalModeRef.current) {
+      const res = await fetchJsonOrNull<{
+        served: Order | null;
+        removedIndex: number;
+        wrappedAround: boolean;
+        state: ServerStatePayload;
+      }>('./api/orders/dequeue-circular', { method: 'POST' });
+      if (!res.unreachable && res.data) {
+        return handleResult(res.data);
+      }
+      useLocalModeRef.current = true;
     }
+
+    return handleResult(localCanteenStore.dequeueCircular(), true);
   }, [applyServerState, pushToast]);
 
   const removeHighestPriorityOrder = useCallback(async (): Promise<Order | null> => {
-    try {
-      const res = await fetch('/api/orders/remove-highest-priority', { method: 'POST' });
-      const data = (await res.json()) as { served: Order | null; state: ServerStatePayload };
-      if (data.state) applyServerState(data.state);
-      if (!data.served) {
+    const handleResult = (servedRaw: Order | null, state?: ServerStatePayload, force = false) => {
+      if (state) applyServerState(state, force);
+      if (!servedRaw) {
         pushToast('Priority Queue Empty', 'No pending orders in the Priority Queue.', 'info');
         return null;
       }
-      const served = enrichOrder(data.served);
+      const served = enrichOrder(servedRaw);
       pushToast(
         `Highest Priority Served: ${served.id}`,
         `${served.orderType} order for Table ${served.tableNumber} (${served.foodItem} · ${formatPrice(
@@ -393,26 +458,30 @@ export function useCanteenSystem() {
         served.orderType === 'Urgent' ? 'urgent' : 'success'
       );
       return served;
-    } catch {
-      pushToast('Connection Error', 'Could not remove highest priority order.', 'error');
-      return null;
+    };
+
+    if (!useLocalModeRef.current) {
+      const res = await fetchJsonOrNull<{ served: Order | null; state: ServerStatePayload }>(
+        './api/orders/remove-highest-priority',
+        { method: 'POST' }
+      );
+      if (!res.unreachable && res.data) {
+        return handleResult(res.data.served, res.data.state);
+      }
+      useLocalModeRef.current = true;
     }
+
+    const localRes = localCanteenStore.removeHighestPriority();
+    return handleResult(localRes.served, localRes.state, true);
   }, [applyServerState, pushToast]);
 
   const serveSpecificOrder = useCallback(
     async (orderId: string): Promise<boolean> => {
-      try {
-        const res = await fetch('/api/orders/serve', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ orderId }),
-        });
-        const data = (await res.json()) as {
-          served: Order | null;
-          state: ServerStatePayload;
-          reason?: string;
-        };
-        if (data.state) applyServerState(data.state);
+      const handleResult = (
+        data: { served: Order | null; state: ServerStatePayload; reason?: string },
+        force = false
+      ) => {
+        if (data.state) applyServerState(data.state, force);
         if (!data.served) {
           if (data.reason === 'already_completed') {
             pushToast('Already Completed', `${orderId} has already been served.`, 'info');
@@ -426,57 +495,91 @@ export function useCanteenSystem() {
           served.orderType === 'Urgent' ? 'urgent' : 'success'
         );
         return true;
-      } catch {
-        pushToast('Connection Error', 'Could not serve order.', 'error');
-        return false;
+      };
+
+      if (!useLocalModeRef.current) {
+        const res = await fetchJsonOrNull<{
+          served: Order | null;
+          state: ServerStatePayload;
+          reason?: string;
+        }>('./api/orders/serve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId }),
+        });
+        if (!res.unreachable && res.data) {
+          return handleResult(res.data);
+        }
+        useLocalModeRef.current = true;
       }
+
+      return handleResult(localCanteenStore.serveSpecific(orderId), true);
     },
     [applyServerState, pushToast]
   );
 
   const logPeekOperation = useCallback(
     (structure: QueueOperationEvent['structure'], summary: string, orderId?: string) => {
-      fetch('/api/orders/peek', {
+      if (useLocalModeRef.current) {
+        applyServerState(localCanteenStore.logPeek(structure, summary, orderId), true);
+        return;
+      }
+      fetchJsonOrNull<{ state?: ServerStatePayload }>('./api/orders/peek', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ structure, summary, orderId }),
-      })
-        .then((res) => res.json())
-        .then((data: { state?: ServerStatePayload }) => {
-          if (data.state) applyServerState(data.state);
-        })
-        .catch(() => {
-          // ignore non-critical peek log network error
-        });
+      }).then((res) => {
+        if (res.data?.state) applyServerState(res.data.state);
+      });
     },
     [applyServerState]
   );
 
   const clearHistory = useCallback(async () => {
-    try {
-      const res = await fetch('/api/orders/clear-history', { method: 'POST' });
-      const data = (await res.json()) as { state: ServerStatePayload };
-      if (data.state) applyServerState(data.state);
-      pushToast('Order History Cleared', 'Completed order records have been removed.', 'info');
-    } catch {
-      pushToast('Connection Error', 'Could not clear order history.', 'error');
+    if (!useLocalModeRef.current) {
+      const res = await fetchJsonOrNull<{ state: ServerStatePayload }>(
+        './api/orders/clear-history',
+        { method: 'POST' }
+      );
+      if (!res.unreachable && res.data?.state) {
+        applyServerState(res.data.state);
+        pushToast('Order History Cleared', 'Completed order records have been removed.', 'info');
+        return;
+      }
+      useLocalModeRef.current = true;
     }
+
+    const localRes = localCanteenStore.clearHistory();
+    applyServerState(localRes.state, true);
+    pushToast('Order History Cleared', 'Completed order records have been removed.', 'info');
   }, [applyServerState, pushToast]);
 
   const clearAllOrders = useCallback(async () => {
-    try {
-      const res = await fetch('/api/orders/clear-all', { method: 'POST' });
-      const data = (await res.json()) as { state: ServerStatePayload };
-      if (data.state) applyServerState(data.state);
-      localCreatedIdsRef.current.clear();
-      pushToast(
-        'All Orders Cleared',
-        'All queues (capacity 30) are now empty and ready for live QR orders.',
-        'info'
-      );
-    } catch {
-      pushToast('Connection Error', 'Could not clear orders.', 'error');
+    if (!useLocalModeRef.current) {
+      const res = await fetchJsonOrNull<{ state: ServerStatePayload }>('./api/orders/clear-all', {
+        method: 'POST',
+      });
+      if (!res.unreachable && res.data?.state) {
+        applyServerState(res.data.state);
+        localCreatedIdsRef.current.clear();
+        pushToast(
+          'All Orders Cleared',
+          'All queues (capacity 30) are now empty and ready for live QR orders.',
+          'info'
+        );
+        return;
+      }
+      useLocalModeRef.current = true;
     }
+
+    const nextState = localCanteenStore.clearAll();
+    applyServerState(nextState, true);
+    localCreatedIdsRef.current.clear();
+    pushToast(
+      'All Orders Cleared',
+      'All queues (capacity 30) are now empty and ready for orders.',
+      'info'
+    );
   }, [applyServerState, pushToast]);
 
   // Derived synchronized snapshots and metrics
