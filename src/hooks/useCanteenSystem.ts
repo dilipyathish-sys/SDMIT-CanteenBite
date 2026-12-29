@@ -140,6 +140,8 @@ export function useCanteenSystem() {
   const [syncMode, setSyncMode] = useState<'server' | 'local'>('server');
 
   const localCreatedIdsRef = useRef<Set<string>>(new Set());
+  const seenOrderIdsRef = useRef<Set<string>>(new Set());
+  const hasHydratedRef = useRef<boolean>(false);
   const localVersionRef = useRef<number>(0);
   const useLocalModeRef = useRef<boolean>(false);
 
@@ -182,24 +184,60 @@ export function useCanteenSystem() {
     []
   );
 
-  const applyServerState = useCallback((payload: ServerStatePayload, force = false) => {
-    if (!payload || !payload.dynamicArray || !payload.normalQueue || !payload.circularQueue || !payload.priorityQueue) {
-      return;
-    }
-    if (!force && typeof payload.version === 'number' && payload.version < localVersionRef.current) {
-      return;
-    }
-    localVersionRef.current = payload.version || 0;
-    setEngines(hydrateFromServer(payload));
-    if (payload.lastServedOrder) {
-      setLastServedOrder(enrichOrder(payload.lastServedOrder));
-    } else {
-      setLastServedOrder(null);
-    }
-    if (payload.lastHighlight) {
-      setLastHighlight(payload.lastHighlight);
-    }
-  }, []);
+  const applyServerState = useCallback(
+    (payload: ServerStatePayload, force = false, notifyNew = false) => {
+      if (
+        !payload ||
+        !payload.dynamicArray ||
+        !payload.normalQueue ||
+        !payload.circularQueue ||
+        !payload.priorityQueue
+      ) {
+        return;
+      }
+      if (!force && typeof payload.version === 'number' && payload.version < localVersionRef.current) {
+        return;
+      }
+
+      const incomingOrders = (payload.dynamicArray.buffer || []).filter(
+        (o): o is Order => Boolean(o && o.id)
+      );
+
+      if (notifyNew && hasHydratedRef.current) {
+        for (const raw of incomingOrders) {
+          if (
+            raw.status === 'Pending' &&
+            !seenOrderIdsRef.current.has(raw.id) &&
+            !localCreatedIdsRef.current.has(raw.id)
+          ) {
+            const incoming = enrichOrder(raw);
+            pushToast(
+              `New QR Order · ${incoming.id}`,
+              `${incoming.quantity}x ${incoming.foodItem} (${formatPrice(
+                incoming.totalPrice
+              )}) for ${incoming.customerName} · Table ${incoming.tableNumber}`,
+              incoming.orderType === 'Urgent' ? 'urgent' : 'success'
+            );
+          }
+        }
+      }
+
+      seenOrderIdsRef.current = new Set(incomingOrders.map((o) => o.id));
+      hasHydratedRef.current = true;
+
+      localVersionRef.current = payload.version || 0;
+      setEngines(hydrateFromServer(payload));
+      if (payload.lastServedOrder) {
+        setLastServedOrder(enrichOrder(payload.lastServedOrder));
+      } else {
+        setLastServedOrder(null);
+      }
+      if (payload.lastHighlight) {
+        setLastHighlight(payload.lastHighlight);
+      }
+    },
+    [pushToast]
+  );
 
   // Probe live backend; connect SSE when available, otherwise run seamlessly in local browser mode (GitHub Pages)
   useEffect(() => {
@@ -218,19 +256,7 @@ export function useCanteenSystem() {
               meta?: { event: string; order?: Order };
             };
             if (parsed.state) {
-              applyServerState(parsed.state);
-            }
-            if (parsed.meta?.event === 'order_created' && parsed.meta.order) {
-              const incoming = enrichOrder(parsed.meta.order);
-              if (!localCreatedIdsRef.current.has(incoming.id)) {
-                pushToast(
-                  `New QR Order · ${incoming.id}`,
-                  `${incoming.quantity}x ${incoming.foodItem} (${formatPrice(
-                    incoming.totalPrice
-                  )}) for ${incoming.customerName} · Table ${incoming.tableNumber}`,
-                  incoming.orderType === 'Urgent' ? 'urgent' : 'success'
-                );
-              }
+              applyServerState(parsed.state, false, true);
             }
           } catch {
             // ignore malformed SSE event
@@ -262,19 +288,7 @@ export function useCanteenSystem() {
           const payload = event.data;
           if (!payload?.state) return;
           localCanteenStore.load();
-          applyServerState(payload.state, true);
-          if (payload.meta?.event === 'order_created' && payload.meta.order) {
-            const incoming = enrichOrder(payload.meta.order);
-            if (!localCreatedIdsRef.current.has(incoming.id)) {
-              pushToast(
-                `New Order · ${incoming.id}`,
-                `${incoming.quantity}x ${incoming.foodItem} (${formatPrice(
-                  incoming.totalPrice
-                )}) for ${incoming.customerName} · Table ${incoming.tableNumber}`,
-                incoming.orderType === 'Urgent' ? 'urgent' : 'success'
-              );
-            }
-          }
+          applyServerState(payload.state, true, true);
         };
       }
     } catch {
@@ -286,26 +300,59 @@ export function useCanteenSystem() {
       try {
         const parsed = JSON.parse(event.newValue) as ServerStatePayload;
         localCanteenStore.load();
-        applyServerState(parsed, true);
+        applyServerState(parsed, true, true);
       } catch {
         // ignore malformed storage update
       }
     };
     window.addEventListener('storage', handleStorage);
 
+    let pollTimer: number | null = null;
+
+    const unwrapState = (
+      data: ServerStatePayload | { state?: ServerStatePayload } | null
+    ): ServerStatePayload | null => {
+      if (!data) return null;
+      if ('state' in data && data.state && data.state.dynamicArray) {
+        return data.state;
+      }
+      if ('dynamicArray' in data && data.dynamicArray) {
+        return data;
+      }
+      return null;
+    };
+
+    const startBackupPoll = () => {
+      if (pollTimer !== null) return;
+      pollTimer = window.setInterval(async () => {
+        if (closed || useLocalModeRef.current) return;
+        const latest = await fetchJsonOrNull<ServerStatePayload | { state?: ServerStatePayload }>(
+          './api/state'
+        );
+        const unwrapped = unwrapState(latest.data);
+        if (latest.ok && unwrapped && unwrapped.version > localVersionRef.current) {
+          applyServerState(unwrapped, false, true);
+        }
+      }, 3000);
+    };
+
     (async () => {
-      const probe = await fetchJsonOrNull<ServerStatePayload>('./api/state');
+      const probe = await fetchJsonOrNull<ServerStatePayload | { state?: ServerStatePayload }>(
+        './api/state'
+      );
       if (closed) return;
-      if (probe.ok && probe.data && probe.data.dynamicArray) {
+      const serverState = unwrapState(probe.data);
+      if (probe.ok && serverState) {
         useLocalModeRef.current = false;
         setSyncMode('server');
-        applyServerState(probe.data, true);
+        applyServerState(serverState, true, false);
         connectSse();
+        startBackupPoll();
       } else {
         useLocalModeRef.current = true;
         setSyncMode('local');
         localCanteenStore.load();
-        applyServerState(localCanteenStore.getState(), true);
+        applyServerState(localCanteenStore.getState(), true, false);
       }
     })();
 
@@ -317,8 +364,11 @@ export function useCanteenSystem() {
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
     };
-  }, [applyServerState, pushToast]);
+  }, [applyServerState]);
 
   const toggleTheme = useCallback(() => {
     setIsDark((prev) => !prev);

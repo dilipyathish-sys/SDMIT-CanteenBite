@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
+  CheckCircle2,
   ClipboardList,
+  Flame,
   Layers,
   Moon,
   Network,
@@ -26,6 +28,7 @@ import {
   CANTEEN_MENU,
   HOTEL_BACKDROP_IMAGE,
   TOTAL_TABLES,
+  formatPrice,
 } from './data/sampleOrders';
 import { useCanteenSystem } from './hooks/useCanteenSystem';
 import { CanteenMenuItem } from './types/order';
@@ -283,6 +286,114 @@ export default function App() {
             </div>
 
             <DashboardStats stats={stats} />
+
+            {/* Live Incoming Orders Display */}
+            <div className="bg-white/95 dark:bg-[#12201A]/95 border border-slate-200 dark:border-emerald-900/70 rounded-xl p-5 sm:p-6 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <div>
+                  <h2 className="text-lg font-bold text-emerald-950 dark:text-white">
+                    Live Incoming Orders
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                    Orders placed from mobile QR or the counter appear here immediately in serving priority order.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('orders')}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-emerald-800 hover:bg-slate-50 dark:hover:bg-emerald-950 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                  >
+                    View All ({allOrders.length})
+                  </button>
+                  {priorityQueueItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={serveNextOrder}
+                      className="px-3.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold transition-colors"
+                    >
+                      Serve Next
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {priorityQueueItems.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 dark:border-emerald-800/80 bg-slate-50/70 dark:bg-[#0B1310]/70 py-8 px-4 text-center">
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    Waiting for incoming orders
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Customer mobile QR orders and manual counter orders will display their details live right here.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {priorityQueueItems.slice(0, 6).map((order, idx) => (
+                    <div
+                      key={order.id}
+                      className={`rounded-xl border p-3.5 flex items-center gap-3.5 transition-colors ${
+                        order.orderType === 'Urgent'
+                          ? 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/60'
+                          : 'bg-slate-50/80 dark:bg-[#0B1310] border-slate-200 dark:border-emerald-900/70'
+                      }`}
+                    >
+                      <img
+                        src={order.itemImage}
+                        alt={order.foodItem}
+                        referrerPolicy="no-referrer"
+                        className="w-14 h-14 rounded-lg object-cover shrink-0 bg-slate-200 dark:bg-emerald-950"
+                      />
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-bold text-emerald-950 dark:text-white">
+                            {order.id}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide inline-flex items-center gap-0.5 ${
+                              order.orderType === 'Urgent'
+                                ? 'bg-red-600 text-white'
+                                : 'bg-emerald-800 text-white'
+                            }`}
+                          >
+                            {order.orderType === 'Urgent' && <Flame className="w-2.5 h-2.5" />}
+                            <span>{order.orderType}</span>
+                          </span>
+                          {idx === 0 && (
+                            <span className="text-[10px] font-semibold text-orange-600 dark:text-orange-400">
+                              Next Up
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-sm font-bold text-slate-900 dark:text-white truncate mt-0.5">
+                          {order.quantity}× {order.foodItem}{' '}
+                          <span className="font-mono text-orange-600 dark:text-orange-400 tabular-nums">
+                            {formatPrice(order.totalPrice)}
+                          </span>
+                        </p>
+
+                        <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                          {order.customerName} · Table <span className="font-mono font-semibold">{order.tableNumber}</span>
+                          {order.specialInstructions ? ` · ${order.specialInstructions}` : ''}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => serveSpecificOrder(order.id)}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-900 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1 transition-colors shrink-0"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5 text-orange-300" aria-hidden="true" />
+                        <span>Serve</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             {/* Quick Section Switcher Cards */}
             <div className="pt-2 space-y-4">
