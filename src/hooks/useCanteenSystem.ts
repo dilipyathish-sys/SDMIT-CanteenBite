@@ -1,0 +1,533 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ARRAY_CAPACITY, formatPrice, getMenuDetails } from '../data/sampleOrders';
+import {
+  CircularQueue,
+  CircularQueueSnapshot,
+  DynamicArray,
+  DynamicArraySnapshot,
+  NormalQueue,
+  NormalQueueSnapshot,
+  PriorityQueue,
+  PriorityQueueSnapshot,
+} from '../dsa/dataStructures';
+import {
+  Order,
+  OrderType,
+  QueueOperationEvent,
+  ToastNotification,
+} from '../types/order';
+
+const THEME_STORAGE_KEY = 'canteen_theme_v1';
+
+interface ServerStatePayload {
+  dynamicArray: DynamicArraySnapshot<Order>;
+  normalQueue: NormalQueueSnapshot<Order>;
+  circularQueue: CircularQueueSnapshot<Order>;
+  priorityQueue: PriorityQueueSnapshot<Order>;
+  nextOrderNumber: number;
+  nextSequence: number;
+  operationLog: QueueOperationEvent[];
+  lastServedOrder: Order | null;
+  lastHighlight: {
+    structure: string;
+    orderId?: string;
+    action: string;
+    timestamp: number;
+  } | null;
+  version: number;
+}
+
+export interface PlaceOrderInput {
+  customerName: string;
+  tableNumber: string;
+  foodItem: string;
+  quantity: number;
+  unitPrice?: number;
+  orderType: OrderType;
+  specialInstructions: string;
+  source?: 'mobile-qr' | 'scanner' | 'counter';
+  clientRequestId?: string;
+}
+
+interface SystemEngines {
+  dynamicArray: DynamicArray<Order>;
+  normalQueue: NormalQueue<Order>;
+  circularQueue: CircularQueue<Order>;
+  priorityQueue: PriorityQueue<Order>;
+  nextOrderNumber: number;
+  nextSequence: number;
+  operationLog: QueueOperationEvent[];
+  version: number;
+}
+
+function buildEmptyEngines(): SystemEngines {
+  return {
+    dynamicArray: new DynamicArray<Order>(ARRAY_CAPACITY),
+    normalQueue: new NormalQueue<Order>(ARRAY_CAPACITY),
+    circularQueue: new CircularQueue<Order>(ARRAY_CAPACITY),
+    priorityQueue: new PriorityQueue<Order>(ARRAY_CAPACITY),
+    nextOrderNumber: 1001,
+    nextSequence: 1,
+    operationLog: [],
+    version: 0,
+  };
+}
+
+function enrichOrder(order: Order & { studentId?: string }): Order {
+  const details = getMenuDetails(order.foodItem);
+  const unitPrice = typeof order.unitPrice === 'number' && order.unitPrice > 0 ? order.unitPrice : details.price;
+  const tableNumber = order.tableNumber || order.studentId || 'T-01';
+  return {
+    ...order,
+    tableNumber,
+    unitPrice,
+    totalPrice:
+      typeof order.totalPrice === 'number' && order.totalPrice > 0
+        ? order.totalPrice
+        : unitPrice * order.quantity,
+    itemImage: order.itemImage || details.image,
+  };
+}
+
+function enrichSnapshot<T extends { buffer: (Order | null)[] }>(snap: T): T {
+  return {
+    ...snap,
+    buffer: snap.buffer.map((item) => (item ? enrichOrder(item) : null)),
+  };
+}
+
+function hydrateFromServer(payload: ServerStatePayload): SystemEngines {
+  return {
+    dynamicArray: DynamicArray.fromSnapshot<Order>(enrichSnapshot(payload.dynamicArray)),
+    normalQueue: NormalQueue.fromSnapshot<Order>(enrichSnapshot(payload.normalQueue)),
+    circularQueue: CircularQueue.fromSnapshot<Order>(enrichSnapshot(payload.circularQueue)),
+    priorityQueue: PriorityQueue.fromSnapshot<Order>(enrichSnapshot(payload.priorityQueue)),
+    nextOrderNumber: payload.nextOrderNumber || 1001,
+    nextSequence: payload.nextSequence || 1,
+    operationLog: Array.isArray(payload.operationLog) ? payload.operationLog : [],
+    version: typeof payload.version === 'number' ? payload.version : 0,
+  };
+}
+
+export function useCanteenSystem() {
+  const [engines, setEngines] = useState<SystemEngines>(() => buildEmptyEngines());
+  const [toasts, setToasts] = useState<ToastNotification[]>([]);
+  const [lastServedOrder, setLastServedOrder] = useState<Order | null>(null);
+  const [lastHighlight, setLastHighlight] = useState<ServerStatePayload['lastHighlight']>(null);
+
+  const localCreatedIdsRef = useRef<Set<string>>(new Set());
+  const localVersionRef = useRef<number>(0);
+
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved !== null) return saved === 'dark';
+    } catch {
+      // ignore storage access issues
+    }
+    return false;
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDark) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  }, [isDark]);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (title: string, message: string, variant: ToastNotification['variant'] = 'info') => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, title, message, variant }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4500);
+    },
+    []
+  );
+
+  const applyServerState = useCallback((payload: ServerStatePayload) => {
+    if (!payload || !payload.dynamicArray || !payload.normalQueue || !payload.circularQueue || !payload.priorityQueue) {
+      return;
+    }
+    if (typeof payload.version === 'number' && payload.version < localVersionRef.current) {
+      return;
+    }
+    localVersionRef.current = payload.version || 0;
+    setEngines(hydrateFromServer(payload));
+    if (payload.lastServedOrder) {
+      setLastServedOrder(enrichOrder(payload.lastServedOrder));
+    } else {
+      setLastServedOrder(null);
+    }
+    if (payload.lastHighlight) {
+      setLastHighlight(payload.lastHighlight);
+    }
+  }, []);
+
+  // Connect to real-time SSE stream so mobile QR orders appear immediately on laptops/screens
+  useEffect(() => {
+    let closed = false;
+    let source: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      try {
+        source = new EventSource('/api/orders/stream');
+        source.addEventListener('sync', (event) => {
+          try {
+            const parsed = JSON.parse((event as MessageEvent).data) as {
+              state: ServerStatePayload;
+              meta?: { event: string; order?: Order };
+            };
+            if (parsed.state) {
+              applyServerState(parsed.state);
+            }
+            if (parsed.meta?.event === 'order_created' && parsed.meta.order) {
+              const incoming = enrichOrder(parsed.meta.order);
+              if (!localCreatedIdsRef.current.has(incoming.id)) {
+                pushToast(
+                  `New QR Order · ${incoming.id}`,
+                  `${incoming.quantity}x ${incoming.foodItem} (${formatPrice(
+                    incoming.totalPrice
+                  )}) for ${incoming.customerName} · Table ${incoming.tableNumber}`,
+                  incoming.orderType === 'Urgent' ? 'urgent' : 'success'
+                );
+              }
+            }
+          } catch {
+            // ignore malformed SSE event
+          }
+        });
+
+        source.onerror = () => {
+          source?.close();
+          source = null;
+          if (!closed && reconnectTimer === null) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              connect();
+            }, 3000);
+          }
+        };
+      } catch {
+        // retry on transient failure
+      }
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      source?.close();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+    };
+  }, [applyServerState, pushToast]);
+
+  const toggleTheme = useCallback(() => {
+    setIsDark((prev) => !prev);
+  }, []);
+
+  const placeOrder = useCallback(
+    async (input: PlaceOrderInput): Promise<Order | null> => {
+      try {
+        const res = await fetch('/api/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customerName: input.customerName.trim(),
+            tableNumber: input.tableNumber.trim().toUpperCase(),
+            foodItem: input.foodItem.trim(),
+            quantity: input.quantity,
+            unitPrice: input.unitPrice,
+            orderType: input.orderType,
+            specialInstructions: input.specialInstructions.trim(),
+            source: input.source || 'counter',
+            clientRequestId: input.clientRequestId,
+          }),
+        });
+
+        const data = (await res.json()) as {
+          order?: Order;
+          state?: ServerStatePayload;
+          error?: string;
+        };
+
+        if (!res.ok || !data.order || !data.state) {
+          pushToast('Order Failed', data.error || 'Could not place order. Please check your details.', 'error');
+          return null;
+        }
+
+        const created = enrichOrder(data.order);
+        localCreatedIdsRef.current.add(created.id);
+        if (localCreatedIdsRef.current.size > 100) {
+          const oldest = localCreatedIdsRef.current.values().next().value;
+          if (oldest) localCreatedIdsRef.current.delete(oldest);
+        }
+
+        applyServerState(data.state);
+
+        pushToast(
+          `${created.id} Placed (${created.orderType})`,
+          `${created.quantity}x ${created.foodItem} (${formatPrice(
+            created.totalPrice
+          )}) for Table ${created.tableNumber} added to ${
+            created.orderType === 'Urgent' ? 'Priority Queue' : 'Normal & Circular Queues'
+          }.`,
+          created.orderType === 'Urgent' ? 'urgent' : 'success'
+        );
+
+        return created;
+      } catch {
+        pushToast('Connection Error', 'Unable to reach the canteen server. Please try again.', 'error');
+        return null;
+      }
+    },
+    [applyServerState, pushToast]
+  );
+
+  const serveNextOrder = useCallback(async (): Promise<Order | null> => {
+    try {
+      const res = await fetch('/api/orders/serve-next', { method: 'POST' });
+      const data = (await res.json()) as { served: Order | null; state: ServerStatePayload };
+      if (data.state) applyServerState(data.state);
+
+      if (!data.served) {
+        pushToast('No Pending Orders', 'All canteen orders have already been served.', 'info');
+        return null;
+      }
+
+      const served = enrichOrder(data.served);
+      pushToast(
+        `Served ${served.id} · ${formatPrice(served.totalPrice)}`,
+        `${served.orderType} order: ${served.quantity}x ${served.foodItem} handed over to ${served.customerName} (Table ${served.tableNumber}).`,
+        served.orderType === 'Urgent' ? 'urgent' : 'success'
+      );
+      return served;
+    } catch {
+      pushToast('Connection Error', 'Could not serve next order.', 'error');
+      return null;
+    }
+  }, [applyServerState, pushToast]);
+
+  const dequeueNormalOrder = useCallback(async (): Promise<Order | null> => {
+    try {
+      const res = await fetch('/api/orders/dequeue-normal', { method: 'POST' });
+      const data = (await res.json()) as { served: Order | null; state: ServerStatePayload };
+      if (data.state) applyServerState(data.state);
+      if (!data.served) {
+        pushToast('Normal Queue Empty', 'No pending Normal orders to dequeue.', 'info');
+        return null;
+      }
+      const served = enrichOrder(data.served);
+      pushToast(
+        `Normal Queue Dequeued ${served.id}`,
+        `Served ${served.foodItem} (${formatPrice(served.totalPrice)}) for Table ${served.tableNumber}.`,
+        'success'
+      );
+      return served;
+    } catch {
+      pushToast('Connection Error', 'Could not dequeue normal order.', 'error');
+      return null;
+    }
+  }, [applyServerState, pushToast]);
+
+  const dequeueCircularOrder = useCallback(async (): Promise<Order | null> => {
+    try {
+      const res = await fetch('/api/orders/dequeue-circular', { method: 'POST' });
+      const data = (await res.json()) as {
+        served: Order | null;
+        removedIndex: number;
+        wrappedAround: boolean;
+        state: ServerStatePayload;
+      };
+      if (data.state) applyServerState(data.state);
+      if (!data.served) {
+        pushToast('Circular Queue Empty', 'No pending Normal orders in the Circular Queue.', 'info');
+        return null;
+      }
+      const served = enrichOrder(data.served);
+      pushToast(
+        `Circular Queue Dequeued ${served.id}`,
+        `Handed over ${served.foodItem} (${formatPrice(served.totalPrice)}) from slot [${data.removedIndex}]${
+          data.wrappedAround ? ' with FRONT wrap-around!' : '.'
+        }`,
+        'success'
+      );
+      return served;
+    } catch {
+      pushToast('Connection Error', 'Could not dequeue circular order.', 'error');
+      return null;
+    }
+  }, [applyServerState, pushToast]);
+
+  const removeHighestPriorityOrder = useCallback(async (): Promise<Order | null> => {
+    try {
+      const res = await fetch('/api/orders/remove-highest-priority', { method: 'POST' });
+      const data = (await res.json()) as { served: Order | null; state: ServerStatePayload };
+      if (data.state) applyServerState(data.state);
+      if (!data.served) {
+        pushToast('Priority Queue Empty', 'No pending orders in the Priority Queue.', 'info');
+        return null;
+      }
+      const served = enrichOrder(data.served);
+      pushToast(
+        `Highest Priority Served: ${served.id}`,
+        `${served.orderType} order for Table ${served.tableNumber} (${served.foodItem} · ${formatPrice(
+          served.totalPrice
+        )}).`,
+        served.orderType === 'Urgent' ? 'urgent' : 'success'
+      );
+      return served;
+    } catch {
+      pushToast('Connection Error', 'Could not remove highest priority order.', 'error');
+      return null;
+    }
+  }, [applyServerState, pushToast]);
+
+  const serveSpecificOrder = useCallback(
+    async (orderId: string): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/orders/serve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId }),
+        });
+        const data = (await res.json()) as {
+          served: Order | null;
+          state: ServerStatePayload;
+          reason?: string;
+        };
+        if (data.state) applyServerState(data.state);
+        if (!data.served) {
+          if (data.reason === 'already_completed') {
+            pushToast('Already Completed', `${orderId} has already been served.`, 'info');
+          }
+          return false;
+        }
+        const served = enrichOrder(data.served);
+        pushToast(
+          `Served ${served.id} · ${formatPrice(served.totalPrice)}`,
+          `${served.foodItem} handed over to ${served.customerName} (Table ${served.tableNumber}).`,
+          served.orderType === 'Urgent' ? 'urgent' : 'success'
+        );
+        return true;
+      } catch {
+        pushToast('Connection Error', 'Could not serve order.', 'error');
+        return false;
+      }
+    },
+    [applyServerState, pushToast]
+  );
+
+  const logPeekOperation = useCallback(
+    (structure: QueueOperationEvent['structure'], summary: string, orderId?: string) => {
+      fetch('/api/orders/peek', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ structure, summary, orderId }),
+      })
+        .then((res) => res.json())
+        .then((data: { state?: ServerStatePayload }) => {
+          if (data.state) applyServerState(data.state);
+        })
+        .catch(() => {
+          // ignore non-critical peek log network error
+        });
+    },
+    [applyServerState]
+  );
+
+  const clearHistory = useCallback(async () => {
+    try {
+      const res = await fetch('/api/orders/clear-history', { method: 'POST' });
+      const data = (await res.json()) as { state: ServerStatePayload };
+      if (data.state) applyServerState(data.state);
+      pushToast('Order History Cleared', 'Completed order records have been removed.', 'info');
+    } catch {
+      pushToast('Connection Error', 'Could not clear order history.', 'error');
+    }
+  }, [applyServerState, pushToast]);
+
+  const clearAllOrders = useCallback(async () => {
+    try {
+      const res = await fetch('/api/orders/clear-all', { method: 'POST' });
+      const data = (await res.json()) as { state: ServerStatePayload };
+      if (data.state) applyServerState(data.state);
+      localCreatedIdsRef.current.clear();
+      pushToast(
+        'All Orders Cleared',
+        'All queues (capacity 30) are now empty and ready for live QR orders.',
+        'info'
+      );
+    } catch {
+      pushToast('Connection Error', 'Could not clear orders.', 'error');
+    }
+  }, [applyServerState, pushToast]);
+
+  // Derived synchronized snapshots and metrics
+  const allOrders = engines.dynamicArray.toArray();
+  const pendingOrders = allOrders.filter((o) => o.status === 'Pending');
+  const completedOrders = allOrders
+    .filter((o) => o.status === 'Completed')
+    .sort((a, b) => {
+      const ta = a.servedAt ? new Date(a.servedAt).getTime() : 0;
+      const tb = b.servedAt ? new Date(b.servedAt).getTime() : 0;
+      return tb - ta;
+    });
+
+  const stats = {
+    totalOrders: allOrders.length,
+    pendingOrders: pendingOrders.length,
+    normalOrders: allOrders.filter((o) => o.orderType === 'Normal').length,
+    pendingNormalOrders: pendingOrders.filter((o) => o.orderType === 'Normal').length,
+    urgentOrders: allOrders.filter((o) => o.orderType === 'Urgent').length,
+    pendingUrgentOrders: pendingOrders.filter((o) => o.orderType === 'Urgent').length,
+    completedOrders: completedOrders.length,
+  };
+
+  return {
+    isDark,
+    toggleTheme,
+    toasts,
+    dismissToast,
+    lastHighlight,
+    lastServedOrder,
+    allOrders,
+    pendingOrders,
+    completedOrders,
+    stats,
+    dynamicArraySnapshot: engines.dynamicArray.getSnapshot(),
+    normalQueueSnapshot: engines.normalQueue.getSnapshot(),
+    normalQueueItems: engines.normalQueue.display(),
+    circularQueueSnapshot: engines.circularQueue.getSnapshot(),
+    circularQueueItems: engines.circularQueue.displayQueue(),
+    priorityQueueSnapshot: engines.priorityQueue.getSnapshot(),
+    priorityQueueItems: engines.priorityQueue.displayPriorityQueue(),
+    nextToServe: engines.priorityQueue.peekHighestPriority(),
+    operationLog: engines.operationLog,
+    placeOrder,
+    serveNextOrder,
+    dequeueNormalOrder,
+    dequeueCircularOrder,
+    removeHighestPriorityOrder,
+    serveSpecificOrder,
+    logPeekOperation,
+    clearHistory,
+    clearAllOrders,
+  };
+}

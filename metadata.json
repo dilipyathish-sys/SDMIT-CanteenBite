@@ -1,0 +1,6 @@
+{
+  "name": "Canteen Order Management System",
+  "description": "College canteen order management and Data Structures visualization system built with Dynamic Arrays, Normal FIFO Queue, Circular Queue, and Priority Queue.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
